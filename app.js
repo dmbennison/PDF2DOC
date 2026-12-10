@@ -95,21 +95,8 @@ function cmykToHex(c, m, y, k) {
   return rgbToHex(r, g, b);
 }
 
-/**
- * Extracts a timeline of fill colors from the page's operator list.
- * PDF.js OPS constants map to drawing commands.
- */
-async function extractFillColors(page, viewport) {
-  const OPS = pdfjsLib.OPS;
-  const opList = await page.getOperatorList();
-  const colorEvents = [];
-
-  let currentColor = "000000";
-  const colorStack = [];
-  let ctm = [1, 0, 0, 1, 0, 0];
-  const ctmStack = [];
-
-  const multiplyMatrix = (m1, m2) => [
+function multiplyMatrix(m1, m2) {
+  return [
     m1[0] * m2[0] + m1[2] * m2[1],
     m1[1] * m2[0] + m1[3] * m2[1],
     m1[0] * m2[2] + m1[2] * m2[3],
@@ -117,58 +104,206 @@ async function extractFillColors(page, viewport) {
     m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
     m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
   ];
+}
+
+function applyMatrixToPoint(m, x, y) {
+  return {
+    x: m[0] * x + m[2] * y + m[4],
+    y: m[1] * x + m[3] * y + m[5],
+  };
+}
+
+/**
+ * Extracts spatial fill color samples for text draws and filled background boxes
+ * from the page's operator list.
+ */
+async function extractVisualStyles(page, viewport) {
+  const OPS = pdfjsLib.OPS;
+  const opList = await page.getOperatorList();
+
+  const textColors = []; // { x, y, color }
+  const bgBoxes = []; // { x1, y1, x2, y2, color }
+
+  let fillColor = "000000";
+  const stateStack = [];
+
+  let ctm = [1, 0, 0, 1, 0, 0];
+  let textMatrix = [1, 0, 0, 1, 0, 0];
+  let textLineMatrix = [1, 0, 0, 1, 0, 0];
+  let pendingRects = [];
+
+  const recordRect = (rx, ry, rw, rh) => {
+    const p1 = applyMatrixToPoint(ctm, rx, ry);
+    const p2 = applyMatrixToPoint(ctm, rx + rw, ry + rh);
+    const topY = viewport.height - Math.max(p1.y, p2.y);
+    const botY = viewport.height - Math.min(p1.y, p2.y);
+    const leftX = Math.min(p1.x, p2.x);
+    const rightX = Math.max(p1.x, p2.x);
+
+    const w = rightX - leftX;
+    const h = botY - topY;
+    // Ignore tiny hairlines or giant full-page background sheets
+    if (w < 6 || h < 4) return;
+    if (w > viewport.width * 0.96 && h > viewport.height * 0.96) return;
+
+    pendingRects.push({
+      x1: leftX,
+      y1: topY,
+      x2: rightX,
+      y2: botY,
+    });
+  };
+
+  const commitFills = () => {
+    if (!pendingRects.length) return;
+    // Skip pure white fills unless subtle off-white
+    if (fillColor !== "FFFFFF") {
+      for (const rect of pendingRects) {
+        bgBoxes.push({ ...rect, color: fillColor });
+      }
+    }
+    pendingRects = [];
+  };
 
   for (let i = 0; i < opList.fnArray.length; i++) {
     const fn = opList.fnArray[i];
     const args = opList.argsArray[i] || [];
 
     if (fn === OPS.save) {
-      colorStack.push(currentColor);
-      ctmStack.push([...ctm]);
+      stateStack.push({
+        fillColor,
+        ctm: [...ctm],
+        textMatrix: [...textMatrix],
+        textLineMatrix: [...textLineMatrix],
+      });
     } else if (fn === OPS.restore) {
-      if (colorStack.length) currentColor = colorStack.pop();
-      if (ctmStack.length) ctm = ctmStack.pop();
+      const prev = stateStack.pop();
+      if (prev) {
+        fillColor = prev.fillColor;
+        ctm = prev.ctm;
+        textMatrix = prev.textMatrix;
+        textLineMatrix = prev.textLineMatrix;
+      }
+      pendingRects = [];
     } else if (fn === OPS.transform) {
       ctm = multiplyMatrix(ctm, args);
     } else if (fn === OPS.setFillRGBColor) {
-      currentColor = rgbToHex(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+      fillColor = rgbToHex(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
     } else if (fn === OPS.setFillGray) {
-      currentColor = rgbToHex(args[0] ?? 0, args[0] ?? 0, args[0] ?? 0);
+      fillColor = rgbToHex(args[0] ?? 0, args[0] ?? 0, args[0] ?? 0);
     } else if (fn === OPS.setFillCMYKColor) {
-      currentColor = cmykToHex(
+      fillColor = cmykToHex(
         args[0] ?? 0,
         args[1] ?? 0,
         args[2] ?? 0,
         args[3] ?? 1
       );
+    } else if (fn === OPS.beginText) {
+      textMatrix = [1, 0, 0, 1, 0, 0];
+      textLineMatrix = [1, 0, 0, 1, 0, 0];
+    } else if (fn === OPS.setTextMatrix) {
+      textMatrix = [...args];
+      textLineMatrix = [...args];
+    } else if (fn === OPS.moveText) {
+      const [tx = 0, ty = 0] = args;
+      textLineMatrix = multiplyMatrix(textLineMatrix, [1, 0, 0, 1, tx, ty]);
+      textMatrix = [...textLineMatrix];
+    } else if (fn === OPS.setLeadingMoveText) {
+      const [tx = 0, ty = 0] = args;
+      textLineMatrix = multiplyMatrix(textLineMatrix, [1, 0, 0, 1, tx, ty]);
+      textMatrix = [...textLineMatrix];
     } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
-      const ty = ctm[5];
-      const yFromTop = viewport.height - ty;
-      colorEvents.push({ y: yFromTop, color: currentColor });
+      const combined = multiplyMatrix(ctm, textMatrix);
+      const yFromTop = viewport.height - combined[5];
+      textColors.push({
+        x: combined[4],
+        y: yFromTop,
+        color: fillColor,
+      });
+    } else if (fn === OPS.constructPath) {
+      // args[0] is sub-ops array, args[1] is coordinates array
+      const subOps = args[0] || [];
+      const coords = args[1] || [];
+      let cIdx = 0;
+      for (const sop of subOps) {
+        if (sop === OPS.rectangle) {
+          const rx = coords[cIdx++];
+          const ry = coords[cIdx++];
+          const rw = coords[cIdx++];
+          const rh = coords[cIdx++];
+          recordRect(rx, ry, rw, rh);
+        } else if (sop === OPS.moveTo || sop === OPS.lineTo) {
+          cIdx += 2;
+        } else if (sop === OPS.curveTo) {
+          cIdx += 6;
+        }
+      }
+    } else if (
+      fn === OPS.fill ||
+      fn === OPS.eoFill ||
+      fn === OPS.fillStroke ||
+      fn === OPS.eoFillStroke ||
+      fn === OPS.closePathFillStroke ||
+      fn === OPS.closePathEOFillStroke
+    ) {
+      commitFills();
+    } else if (fn === OPS.endPath) {
+      pendingRects = [];
     }
   }
 
-  return colorEvents;
+  return { textColors, bgBoxes };
 }
 
-function findNearestColor(colorEvents, y, defaultColor = "1F2937") {
-  if (!colorEvents.length) return defaultColor;
-  let best = colorEvents[0];
-  let bestDist = Math.abs(best.y - y);
-  for (const ev of colorEvents) {
-    const d = Math.abs(ev.y - y);
-    if (d < bestDist) {
-      best = ev;
-      bestDist = d;
+function findTextColorAt(textColors, x, y, fallbackY, defaultColor = "1F2937") {
+  if (!textColors.length) return defaultColor;
+  let best = null;
+  let bestScore = Infinity;
+
+  for (const tc of textColors) {
+    const dy = Math.abs(tc.y - fallbackY);
+    if (dy > 14) continue;
+    const dx = Math.abs(tc.x - x);
+    // Weight y more strongly than x so same-line runs match cleanly
+    const score = dy * 4 + dx * 0.35;
+    if (score < bestScore) {
+      bestScore = score;
+      best = tc;
     }
   }
-  return bestDist <= 18 ? best.color : defaultColor;
+
+  return best ? best.color : defaultColor;
 }
 
 /**
- * Normalizes PDF font names (strips subset prefixes and style suffixes)
- * into clean Word-compatible font families.
+ * Finds a background fill hex color if a filled box covers a region/line.
  */
+function findBackgroundShading(bgBoxes, x1, y1, x2, y2) {
+  if (!bgBoxes.length) return null;
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+
+  let bestBox = null;
+  let bestArea = Infinity;
+
+  for (const box of bgBoxes) {
+    const overlapsX = box.x1 <= cx && box.x2 >= cx;
+    const overlapsY = box.y1 <= cy && box.y2 >= cy;
+    if (overlapsX && overlapsY) {
+      const area = (box.x2 - box.x1) * (box.y2 - box.y1);
+      if (area < bestArea) {
+        bestArea = area;
+        bestBox = box;
+      }
+    }
+  }
+
+  if (!bestBox) return null;
+  // Avoid treating near-white or super-dark accidental lines as pastel fills
+  if (bestBox.color === "FFFFFF" || bestBox.color === "000000") return null;
+  return bestBox.color;
+}
+
 function normalizeFontStyle(rawFontName, styleObj) {
   const cleanRaw = (rawFontName || "").replace(/^[A-Z]{6}\+/, "");
   const lower = `${cleanRaw} ${styleObj?.fontFamily || ""}`.toLowerCase();
@@ -178,7 +313,8 @@ function normalizeFontStyle(rawFontName, styleObj) {
     lower.includes("black") ||
     lower.includes("heavy") ||
     lower.includes("semibold") ||
-    lower.includes("demi");
+    lower.includes("demi") ||
+    lower.includes("medium");
 
   const isItalic =
     lower.includes("italic") ||
@@ -198,7 +334,7 @@ function normalizeFontStyle(rawFontName, styleObj) {
     lower.includes("georgia") ||
     lower.includes("garamond") ||
     lower.includes("palatino") ||
-    lower.includes("serif") && !lower.includes("sans")
+    (lower.includes("serif") && !lower.includes("sans"))
   ) {
     wordFont = "Georgia";
   } else if (
@@ -225,9 +361,12 @@ function normalizeFontStyle(rawFontName, styleObj) {
 
 async function extractPageRuns(page) {
   const viewport = page.getViewport({ scale: 1.0 });
-  const [textContent, colorEvents] = await Promise.all([
+  const [textContent, styles] = await Promise.all([
     page.getTextContent(),
-    extractFillColors(page, viewport).catch(() => []),
+    extractVisualStyles(page, viewport).catch(() => ({
+      textColors: [],
+      bgBoxes: [],
+    })),
   ]);
 
   const stylesMap = textContent.styles || {};
@@ -244,7 +383,7 @@ async function extractPageRuns(page) {
       item.fontName,
       stylesMap[item.fontName]
     );
-    const color = findNearestColor(colorEvents, y, "1F2937");
+    const color = findTextColorAt(styles.textColors, x, y, y, "1F2937");
 
     runs.push({
       text: item.str,
@@ -259,17 +398,16 @@ async function extractPageRuns(page) {
     });
   }
 
-  return { runs, pageWidth: viewport.width };
+  return {
+    runs,
+    pageWidth: viewport.width,
+    bgBoxes: styles.bgBoxes,
+  };
 }
 
-/**
- * Detects multi-column x-bands on a page if runs cluster into 2+ distinct columns.
- * Returns null if the page is single-column.
- */
 function detectColumnBands(runs, pageWidth) {
   if (runs.length < 12) return null;
 
-  // Bucket left-edge x positions into 24pt bins
   const binSize = 24;
   const bins = new Map();
   for (const r of runs) {
@@ -283,7 +421,6 @@ function detectColumnBands(runs, pageWidth) {
 
   if (activeBins.length < 2) return null;
 
-  // Merge adjacent active bins into column start anchors
   const anchors = [];
   for (const [binIdx, count] of activeBins) {
     const startX = binIdx * binSize;
@@ -302,7 +439,6 @@ function detectColumnBands(runs, pageWidth) {
 
   if (anchors.length < 2 || anchors.length > 4) return null;
 
-  // Build column ranges with midpoints as boundaries
   const bands = anchors.map((a, idx) => {
     const left =
       idx === 0 ? 0 : (anchors[idx - 1].startX + a.startX) / 2;
@@ -313,7 +449,6 @@ function detectColumnBands(runs, pageWidth) {
     return { left, right, anchorX: a.startX };
   });
 
-  // Verify that a significant portion of runs fall cleanly inside distinct bands
   let assigned = 0;
   for (const r of runs) {
     if (bands.some((b) => r.x >= b.left && r.x < b.right)) assigned++;
@@ -323,11 +458,6 @@ function detectColumnBands(runs, pageWidth) {
   return bands;
 }
 
-/**
- * Orders runs into natural reading order:
- * - Wide elements (likely spanning headers/tables) stay at their y position.
- * - Multi-column elements are ordered column-by-column, top-to-bottom.
- */
 function orderRunsInReadingOrder(runs, pageWidth) {
   const bands = detectColumnBands(runs, pageWidth);
   if (!bands) {
@@ -336,11 +466,11 @@ function orderRunsInReadingOrder(runs, pageWidth) {
     );
   }
 
-  const wideRuns = runs.filter((r) => r.width > pageWidth * 0.48);
+  const wideRuns = runs.filter((r) => r.width > pageWidth * 0.56);
   const colBuckets = bands.map(() => []);
 
   for (const r of runs) {
-    if (r.width > pageWidth * 0.48) continue;
+    if (r.width > pageWidth * 0.56) continue;
     const bandIdx = bands.findIndex((b) => r.x >= b.left && r.x < b.right);
     const targetIdx = bandIdx >= 0 ? bandIdx : 0;
     colBuckets[targetIdx].push(r);
@@ -354,7 +484,6 @@ function orderRunsInReadingOrder(runs, pageWidth) {
     ordered.push(...bucket);
   }
 
-  // Append wide spanning elements sorted by y
   wideRuns.sort((a, b) =>
     Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x
   );
@@ -384,16 +513,14 @@ function groupIntoLines(runs, yTolerance = 4) {
   return lines;
 }
 
-/**
- * Splits a single line into horizontal segments if distinct gaps exist.
- */
-function splitLineSegments(line, gapThreshold = 24) {
+function splitLineSegments(line, gapThreshold = 22) {
   if (line.runs.length <= 1) {
     const r = line.runs[0];
     return r
       ? [
           {
             x: r.x,
+            maxRight: r.x + r.width,
             text: r.text.trim(),
             runs: [r],
           },
@@ -416,6 +543,7 @@ function splitLineSegments(line, gapThreshold = 24) {
     if (gap > gapThreshold) {
       segments.push({
         x: current[0].x,
+        maxRight: Math.max(...current.map((r) => r.x + r.width)),
         text: current
           .map((r) => r.text)
           .join(" ")
@@ -431,6 +559,7 @@ function splitLineSegments(line, gapThreshold = 24) {
 
   segments.push({
     x: current[0].x,
+    maxRight: Math.max(...current.map((r) => r.x + r.width)),
     text: current
       .map((r) => r.text)
       .join(" ")
@@ -443,15 +572,75 @@ function splitLineSegments(line, gapThreshold = 24) {
 }
 
 /**
- * Builds column anchors from multi-segment lines and maps each row's
- * segments into aligned table columns.
+ * Builds clean TextRuns with spacing and merges runs sharing identical style.
  */
-function buildAlignedTable(tableLines) {
-  const lineSegments = tableLines.map((l) => splitLineSegments(l));
-  const allStartXs = [];
+function buildTextRunsFromLine(line, fontSizeOverride) {
+  const rawRuns = [];
+  for (let i = 0; i < line.runs.length; i++) {
+    const r = line.runs[i];
+    const prev = i > 0 ? line.runs[i - 1] : null;
+    const needsSpace =
+      prev &&
+      !prev.text.endsWith(" ") &&
+      !r.text.startsWith(" ") &&
+      r.x - (prev.x + prev.width) > 1.2;
 
-  for (const segs of lineSegments) {
-    for (const s of segs) {
+    const text = (needsSpace ? " " : "") + r.text;
+    const halfPoints = fontSizeOverride
+      ? fontSizeOverride * 2
+      : Math.min(72, Math.max(16, r.fontSize * 2));
+
+    rawRuns.push({
+      text,
+      bold: r.isBold,
+      italics: r.isItalic,
+      font: r.font,
+      size: halfPoints,
+      color: r.color,
+    });
+  }
+
+  // Merge adjacent runs with identical formatting
+  const merged = [];
+  for (const cur of rawRuns) {
+    const last = merged[merged.length - 1];
+    if (
+      last &&
+      last.bold === cur.bold &&
+      last.italics === cur.italics &&
+      last.font === cur.font &&
+      last.size === cur.size &&
+      last.color === cur.color
+    ) {
+      last.text += cur.text;
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  return merged.map(
+    (m) =>
+      new TextRun({
+        text: m.text,
+        bold: m.bold,
+        italics: m.italics,
+        font: m.font,
+        size: m.size,
+        color: m.color,
+      })
+  );
+}
+
+function buildAlignedTable(tableLines, bgBoxes) {
+  const lineSegments = tableLines.map((l) => ({
+    y: l.y,
+    maxFontSize: l.maxFontSize,
+    segs: splitLineSegments(l),
+  }));
+
+  const allStartXs = [];
+  for (const row of lineSegments) {
+    for (const s of row.segs) {
       allStartXs.push(s.x);
     }
   }
@@ -480,10 +669,10 @@ function buildAlignedTable(tableLines) {
     right: { style: BorderStyle.SINGLE, size: 4, color: "CBD5E1" },
   };
 
-  const rows = lineSegments.map((segs, rowIdx) => {
+  const rows = lineSegments.map((rowInfo, rowIdx) => {
     const gridCells = Array.from({ length: colCount }, () => []);
 
-    for (const seg of segs) {
+    for (const seg of rowInfo.segs) {
       let bestCol = 0;
       let bestDist = Math.abs(seg.x - colAnchors[0].center);
       for (let c = 1; c < colAnchors.length; c++) {
@@ -493,38 +682,58 @@ function buildAlignedTable(tableLines) {
           bestCol = c;
         }
       }
-      gridCells[bestCol].push(seg.text);
+      gridCells[bestCol].push(seg);
     }
 
     return new TableRow({
       tableHeader: rowIdx === 0,
-      children: gridCells.map((parts, cIdx) => {
-        const text = parts.join(" ").trim();
+      children: gridCells.map((cellSegs, cIdx) => {
+        const anchorX = colAnchors[cIdx].center;
+        const cellTop = rowInfo.y - rowInfo.maxFontSize;
+        const cellBot = rowInfo.y + 4;
+        const detectedBg = findBackgroundShading(
+          bgBoxes,
+          anchorX,
+          cellTop,
+          anchorX + 40,
+          cellBot
+        );
+
         const isHeader = rowIdx === 0;
+        const fillHex = detectedBg || (isHeader ? "EFF6FF" : undefined);
+
+        const cellRuns = [];
+        for (const seg of cellSegs) {
+          for (const r of seg.runs) {
+            cellRuns.push(
+              new TextRun({
+                text: (cellRuns.length ? " " : "") + r.text,
+                bold: isHeader || r.isBold,
+                italics: r.isItalic,
+                font: r.font,
+                size: Math.min(48, Math.max(18, r.fontSize * 2)),
+                color: r.color || (isHeader ? "1E3A8A" : "111827"),
+              })
+            );
+          }
+        }
+
         return new TableCell({
           width: {
             size: Math.floor(100 / colCount),
             type: WidthType.PERCENTAGE,
           },
           borders: cellBorders,
-          shading: isHeader
+          shading: fillHex
             ? {
                 type: ShadingType.SOLID,
-                color: "EFF6FF",
-                fill: "EFF6FF",
+                color: fillHex,
+                fill: fillHex,
               }
             : undefined,
           children: [
             new Paragraph({
-              children: [
-                new TextRun({
-                  text,
-                  bold: isHeader,
-                  font: "Calibri",
-                  size: 20,
-                  color: isHeader ? "1E3A8A" : "111827",
-                }),
-              ],
+              children: cellRuns,
             }),
           ],
         });
@@ -538,39 +747,9 @@ function buildAlignedTable(tableLines) {
   });
 }
 
-function buildTextRunsFromLine(line, fontSizeOverride) {
-  const runs = [];
-  for (let i = 0; i < line.runs.length; i++) {
-    const r = line.runs[i];
-    const prev = i > 0 ? line.runs[i - 1] : null;
-    const needsSpace =
-      prev &&
-      !prev.text.endsWith(" ") &&
-      !r.text.startsWith(" ") &&
-      r.x - (prev.x + prev.width) > 1.5;
-
-    const text = (needsSpace ? " " : "") + r.text;
-    const halfPoints = fontSizeOverride
-      ? fontSizeOverride * 2
-      : Math.min(72, Math.max(16, r.fontSize * 2));
-
-    runs.push(
-      new TextRun({
-        text,
-        bold: r.isBold,
-        italics: r.isItalic,
-        font: r.font,
-        size: halfPoints,
-        color: r.color,
-      })
-    );
-  }
-  return runs;
-}
-
 function buildDocxElementsFromLines(
   lines,
-  { detectTables, bodyFontSize, pageWidth }
+  { detectTables, bodyFontSize, pageWidth, bgBoxes }
 ) {
   const elements = [];
   let tableBuffer = [];
@@ -579,7 +758,7 @@ function buildDocxElementsFromLines(
     if (tableBuffer.length === 0) return;
 
     if (tableBuffer.length >= 2) {
-      const tableEl = buildAlignedTable(tableBuffer);
+      const tableEl = buildAlignedTable(tableBuffer, bgBoxes);
       if (tableEl) {
         elements.push(tableEl);
         elements.push(new Paragraph({ text: "" }));
@@ -588,7 +767,6 @@ function buildDocxElementsFromLines(
       }
     }
 
-    // Fallback: emit buffered lines as regular paragraphs
     for (const line of tableBuffer) {
       elements.push(
         new Paragraph({
@@ -622,6 +800,14 @@ function buildDocxElementsFromLines(
     const verticalGap = prevLine ? Math.max(0, line.y - prevLine.y) : 14;
     const spacingBefore = verticalGap > bodyFontSize * 1.8 ? 140 : 60;
 
+    const bgHex = findBackgroundShading(
+      bgBoxes,
+      line.minX,
+      line.y - line.maxFontSize,
+      line.maxRight,
+      line.y + 4
+    );
+
     let alignment = AlignmentType.LEFT;
     if (pageWidth) {
       const lineCenter = (line.minX + line.maxRight) / 2;
@@ -635,29 +821,38 @@ function buildDocxElementsFromLines(
       }
     }
 
+    const paragraphOpts = {
+      alignment,
+      spacing: { before: spacingBefore, after: 60 },
+      shading: bgHex
+        ? {
+            type: ShadingType.SOLID,
+            color: bgHex,
+            fill: bgHex,
+          }
+        : undefined,
+    };
+
     if (line.maxFontSize >= bodyFontSize * 1.45) {
       elements.push(
         new Paragraph({
+          ...paragraphOpts,
           heading: HeadingLevel.HEADING_1,
-          alignment,
-          spacing: { before: spacingBefore, after: 80 },
           children: buildTextRunsFromLine(line, Math.round(bodyFontSize * 1.5)),
         })
       );
     } else if (line.maxFontSize >= bodyFontSize * 1.2) {
       elements.push(
         new Paragraph({
+          ...paragraphOpts,
           heading: HeadingLevel.HEADING_2,
-          alignment,
-          spacing: { before: spacingBefore, after: 60 },
           children: buildTextRunsFromLine(line, Math.round(bodyFontSize * 1.25)),
         })
       );
     } else {
       elements.push(
         new Paragraph({
-          alignment,
-          spacing: { before: spacingBefore, after: 60 },
+          ...paragraphOpts,
           children: buildTextRunsFromLine(line),
         })
       );
@@ -720,13 +915,14 @@ convertBtn.addEventListener("click", async () => {
     const bodyFontSize = estimateBodyFontSize(flatRuns);
     const children = [];
 
-    perPageData.forEach(({ runs, pageWidth }, index) => {
+    perPageData.forEach(({ runs, pageWidth, bgBoxes }, index) => {
       const orderedRuns = orderRunsInReadingOrder(runs, pageWidth);
       const lines = groupIntoLines(orderedRuns);
       const pageElements = buildDocxElementsFromLines(lines, {
         detectTables: detectTablesEl.checked,
         bodyFontSize,
         pageWidth,
+        bgBoxes,
       });
       children.push(...pageElements);
 
