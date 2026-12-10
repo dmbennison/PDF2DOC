@@ -113,16 +113,12 @@ function applyMatrixToPoint(m, x, y) {
   };
 }
 
-/**
- * Extracts spatial fill color samples for text draws and filled background boxes
- * from the page's operator list.
- */
 async function extractVisualStyles(page, viewport) {
   const OPS = pdfjsLib.OPS;
   const opList = await page.getOperatorList();
 
-  const textColors = []; // { x, y, color }
-  const bgBoxes = []; // { x1, y1, x2, y2, color }
+  const textColors = [];
+  const bgBoxes = [];
 
   let fillColor = "000000";
   const stateStack = [];
@@ -142,7 +138,6 @@ async function extractVisualStyles(page, viewport) {
 
     const w = rightX - leftX;
     const h = botY - topY;
-    // Ignore tiny hairlines or giant full-page background sheets
     if (w < 6 || h < 4) return;
     if (w > viewport.width * 0.96 && h > viewport.height * 0.96) return;
 
@@ -156,7 +151,6 @@ async function extractVisualStyles(page, viewport) {
 
   const commitFills = () => {
     if (!pendingRects.length) return;
-    // Skip pure white fills unless subtle off-white
     if (fillColor !== "FFFFFF") {
       for (const rect of pendingRects) {
         bgBoxes.push({ ...rect, color: fillColor });
@@ -204,11 +198,7 @@ async function extractVisualStyles(page, viewport) {
     } else if (fn === OPS.setTextMatrix) {
       textMatrix = [...args];
       textLineMatrix = [...args];
-    } else if (fn === OPS.moveText) {
-      const [tx = 0, ty = 0] = args;
-      textLineMatrix = multiplyMatrix(textLineMatrix, [1, 0, 0, 1, tx, ty]);
-      textMatrix = [...textLineMatrix];
-    } else if (fn === OPS.setLeadingMoveText) {
+    } else if (fn === OPS.moveText || fn === OPS.setLeadingMoveText) {
       const [tx = 0, ty = 0] = args;
       textLineMatrix = multiplyMatrix(textLineMatrix, [1, 0, 0, 1, tx, ty]);
       textMatrix = [...textLineMatrix];
@@ -221,7 +211,6 @@ async function extractVisualStyles(page, viewport) {
         color: fillColor,
       });
     } else if (fn === OPS.constructPath) {
-      // args[0] is sub-ops array, args[1] is coordinates array
       const subOps = args[0] || [];
       const coords = args[1] || [];
       let cIdx = 0;
@@ -264,7 +253,6 @@ function findTextColorAt(textColors, x, y, fallbackY, defaultColor = "1F2937") {
     const dy = Math.abs(tc.y - fallbackY);
     if (dy > 14) continue;
     const dx = Math.abs(tc.x - x);
-    // Weight y more strongly than x so same-line runs match cleanly
     const score = dy * 4 + dx * 0.35;
     if (score < bestScore) {
       bestScore = score;
@@ -275,9 +263,6 @@ function findTextColorAt(textColors, x, y, fallbackY, defaultColor = "1F2937") {
   return best ? best.color : defaultColor;
 }
 
-/**
- * Finds a background fill hex color if a filled box covers a region/line.
- */
 function findBackgroundShading(bgBoxes, x1, y1, x2, y2) {
   if (!bgBoxes.length) return null;
   const cx = (x1 + x2) / 2;
@@ -299,7 +284,6 @@ function findBackgroundShading(bgBoxes, x1, y1, x2, y2) {
   }
 
   if (!bestBox) return null;
-  // Avoid treating near-white or super-dark accidental lines as pastel fills
   if (bestBox.color === "FFFFFF" || bestBox.color === "000000") return null;
   return bestBox.color;
 }
@@ -571,9 +555,6 @@ function splitLineSegments(line, gapThreshold = 22) {
   return segments.filter((s) => s.text.length > 0);
 }
 
-/**
- * Builds clean TextRuns with spacing and merges runs sharing identical style.
- */
 function buildTextRunsFromLine(line, fontSizeOverride) {
   const rawRuns = [];
   for (let i = 0; i < line.runs.length; i++) {
@@ -600,7 +581,6 @@ function buildTextRunsFromLine(line, fontSizeOverride) {
     });
   }
 
-  // Merge adjacent runs with identical formatting
   const merged = [];
   for (const cur of rawRuns) {
     const last = merged[merged.length - 1];
@@ -631,6 +611,10 @@ function buildTextRunsFromLine(line, fontSizeOverride) {
   );
 }
 
+/**
+ * Builds a Word table with column-anchored placement and horizontal
+ * columnSpan merging when a cell spans across multiple column anchors.
+ */
 function buildAlignedTable(tableLines, bgBoxes) {
   const lineSegments = tableLines.map((l) => ({
     y: l.y,
@@ -670,25 +654,91 @@ function buildAlignedTable(tableLines, bgBoxes) {
   };
 
   const rows = lineSegments.map((rowInfo, rowIdx) => {
-    const gridCells = Array.from({ length: colCount }, () => []);
+    // Map each segment to its start column and how many columns it spans
+    const placed = [];
 
     for (const seg of rowInfo.segs) {
-      let bestCol = 0;
+      let startCol = 0;
       let bestDist = Math.abs(seg.x - colAnchors[0].center);
       for (let c = 1; c < colAnchors.length; c++) {
         const dist = Math.abs(seg.x - colAnchors[c].center);
         if (dist < bestDist) {
           bestDist = dist;
-          bestCol = c;
+          startCol = c;
         }
       }
-      gridCells[bestCol].push(seg);
+
+      // Check if segment extends across subsequent column anchors
+      let endCol = startCol;
+      for (let c = startCol + 1; c < colAnchors.length; c++) {
+        const nextAnchor = colAnchors[c].center;
+        const prevAnchor = colAnchors[c - 1].center;
+        const threshold = (prevAnchor + nextAnchor) / 2;
+        if (seg.maxRight > threshold) {
+          endCol = c;
+        }
+      }
+
+      placed.push({
+        startCol,
+        endCol,
+        span: endCol - startCol + 1,
+        seg,
+      });
+    }
+
+    placed.sort((a, b) => a.startCol - b.startCol);
+
+    const cells = [];
+    let colCursor = 0;
+
+    for (const item of placed) {
+      if (item.startCol < colCursor) {
+        // Append to previous cell if overlapping
+        const prevCellObj = cells[cells.length - 1];
+        if (prevCellObj) {
+          prevCellObj.segs.push(item.seg);
+          prevCellObj.endCol = Math.max(prevCellObj.endCol, item.endCol);
+          prevCellObj.span = prevCellObj.endCol - prevCellObj.startCol + 1;
+        }
+        continue;
+      }
+
+      // Fill any empty leading columns before this item
+      while (colCursor < item.startCol) {
+        cells.push({
+          startCol: colCursor,
+          endCol: colCursor,
+          span: 1,
+          segs: [],
+        });
+        colCursor++;
+      }
+
+      cells.push({
+        startCol: item.startCol,
+        endCol: item.endCol,
+        span: item.span,
+        segs: [item.seg],
+      });
+      colCursor = item.endCol + 1;
+    }
+
+    // Pad trailing columns up to colCount
+    while (colCursor < colCount) {
+      cells.push({
+        startCol: colCursor,
+        endCol: colCursor,
+        span: 1,
+        segs: [],
+      });
+      colCursor++;
     }
 
     return new TableRow({
       tableHeader: rowIdx === 0,
-      children: gridCells.map((cellSegs, cIdx) => {
-        const anchorX = colAnchors[cIdx].center;
+      children: cells.map((cellInfo) => {
+        const anchorX = colAnchors[cellInfo.startCol].center;
         const cellTop = rowInfo.y - rowInfo.maxFontSize;
         const cellBot = rowInfo.y + 4;
         const detectedBg = findBackgroundShading(
@@ -703,7 +753,7 @@ function buildAlignedTable(tableLines, bgBoxes) {
         const fillHex = detectedBg || (isHeader ? "EFF6FF" : undefined);
 
         const cellRuns = [];
-        for (const seg of cellSegs) {
+        for (const seg of cellInfo.segs) {
           for (const r of seg.runs) {
             cellRuns.push(
               new TextRun({
@@ -718,9 +768,9 @@ function buildAlignedTable(tableLines, bgBoxes) {
           }
         }
 
-        return new TableCell({
+        const cellProps = {
           width: {
-            size: Math.floor(100 / colCount),
+            size: Math.floor((100 / colCount) * cellInfo.span),
             type: WidthType.PERCENTAGE,
           },
           borders: cellBorders,
@@ -733,10 +783,17 @@ function buildAlignedTable(tableLines, bgBoxes) {
             : undefined,
           children: [
             new Paragraph({
+              spacing: { before: 20, after: 20 },
               children: cellRuns,
             }),
           ],
-        });
+        };
+
+        if (cellInfo.span > 1) {
+          cellProps.columnSpan = cellInfo.span;
+        }
+
+        return new TableCell(cellProps);
       }),
     });
   });
@@ -761,7 +818,6 @@ function buildDocxElementsFromLines(
       const tableEl = buildAlignedTable(tableBuffer, bgBoxes);
       if (tableEl) {
         elements.push(tableEl);
-        elements.push(new Paragraph({ text: "" }));
         tableBuffer = [];
         return;
       }
@@ -770,6 +826,7 @@ function buildDocxElementsFromLines(
     for (const line of tableBuffer) {
       elements.push(
         new Paragraph({
+          spacing: { before: 20, after: 40 },
           children: buildTextRunsFromLine(line),
         })
       );
@@ -797,8 +854,10 @@ function buildDocxElementsFromLines(
       .trim();
     if (!fullText) continue;
 
-    const verticalGap = prevLine ? Math.max(0, line.y - prevLine.y) : 14;
-    const spacingBefore = verticalGap > bodyFontSize * 1.8 ? 140 : 60;
+    // Keep vertical spacing compact so extra blank lines don't creep into Word
+    const verticalGap = prevLine ? Math.max(0, line.y - prevLine.y) : 12;
+    const spacingBefore = verticalGap > bodyFontSize * 2.1 ? 90 : 20;
+    const spacingAfter = verticalGap > bodyFontSize * 2.1 ? 60 : 30;
 
     const bgHex = findBackgroundShading(
       bgBoxes,
@@ -823,7 +882,7 @@ function buildDocxElementsFromLines(
 
     const paragraphOpts = {
       alignment,
-      spacing: { before: spacingBefore, after: 60 },
+      spacing: { before: spacingBefore, after: spacingAfter },
       shading: bgHex
         ? {
             type: ShadingType.SOLID,
@@ -929,6 +988,7 @@ convertBtn.addEventListener("click", async () => {
       if (pageBreaksEl.checked && index < perPageData.length - 1) {
         children.push(
           new Paragraph({
+            spacing: { before: 0, after: 0 },
             children: [new PageBreak()],
           })
         );
