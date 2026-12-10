@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF to DOCX Converter (Safari &amp; GitHub Pages)</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>PDF to DOCX Converter</h1>
+    <p class="subtitle">
+      Runs locally in Safari—your PDF never leaves your device. Best for text-based PDFs,
+      headings, and grid-aligned tables.
+    </p>
+
+    <section class="dropzone" id="dropzone" aria-label="PDF file upload">
+      <input type="file" id="pdfInput" accept="application/pdf,.pdf" hidden />
+      <p><strong>Choose a PDF file</strong> or drag and drop it here</p>
+      <button type="button" id="pickBtn" class="btn secondary">Select PDF</button>
+      <p class="meta" id="fileMeta">No file selected</p>
+    </section>
+
+    <section class="options">
+      <label class="checkbox-row">
+        <input type="checkbox" id="detectTables" checked />
+        <span>Reconstruct aligned rows into Word tables</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="pageBreaks" checked />
+        <span>Insert page breaks between PDF pages</span>
+      </label>
+    </section>
+
+    <div class="actions">
+      <button type="button" id="convertBtn" class="btn primary" disabled>
+        Convert &amp; Download .DOCX
+      </button>
+    </div>
+
+    <div class="status-box" id="statusBox" role="status" aria-live="polite">
+      Ready.
+    </div>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
